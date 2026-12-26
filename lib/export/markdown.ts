@@ -12,7 +12,7 @@
  * are cloned before sorting), no global mutable state.
  */
 
-import { isDictatedSpeech } from '@/lib/session/events';
+import { failedStatus, isDictatedSpeech } from '@/lib/session/events';
 import type {
   AnnotationShape,
   AssetMeta,
@@ -462,7 +462,7 @@ function renderNetRequest(
   const p = e.payload;
   let status = p.status != null ? String(p.status) : '—';
   if (p.failed) {
-    status = p.status != null ? `${status} FAILED` : 'FAILED';
+    status = failedStatus(p.status, 'FAILED');
     if (p.failureReason) status += ` (${p.failureReason})`;
   }
   const path = urlPath(p.url);
@@ -606,7 +606,7 @@ function renderAppendices(
     lines.push('');
     for (const e of nets) {
       const p = e.payload;
-      const status = p.failed ? 'FAIL' : p.status != null ? String(p.status) : '—';
+      const status = p.failed ? failedStatus(p.status, 'FAIL') : String(p.status ?? '—');
       lines.push(
         `- [${formatClock(e.t)}] ${status} ${p.method} ${escapeInline(p.url)}`,
       );

@@ -324,6 +324,16 @@ describe('renderReport', () => {
     expect(line).toMatch(/\b101\b/);
   });
 
+  it.each([101, 403])('shows %i and FAILED in the Network Index', (status) => {
+    const input = buildSession();
+    const request = input.events.find((e) => e.type === 'net-request')!;
+    Object.assign(request.payload, {
+      status, websocket: true, failed: true, method: 'GET', url: 'wss://example.com/chat',
+    });
+    const index = renderReport(input).split('## Appendix: Network Index')[1];
+    expect(index).toContain(`${status} FAILED GET wss://example.com/chat`);
+  });
+
   it('renders the network request with method, status and body', () => {
     const md = renderReport(buildSession());
     expect(md).toContain('500 POST /v1/orders');

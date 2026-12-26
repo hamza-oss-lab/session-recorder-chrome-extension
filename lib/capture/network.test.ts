@@ -4,6 +4,7 @@ import type {
   NetRequestPayload,
   RawEvent,
 } from '@/lib/session/types';
+import { REDACTED } from './redaction';
 import { NetworkCapturer, type NetworkDeps } from './network';
 
 const SETTINGS: CaptureSettings = {
@@ -51,20 +52,27 @@ describe('NetworkCapturer WebSockets', () => {
     if (status !== undefined) {
       cap.handle(7, 'Network.webSocketHandshakeResponseReceived', {
         requestId,
-        response: { status, headers: { 'Set-Cookie': 'sid=synthetic' } },
+        response: {
+          status,
+          statusText: 'Forbidden synthetic-secret',
+          headers: {
+            'Set-Cookie': 'sid=synthetic-secret',
+            'Sec-WebSocket-Protocol': 'synthetic-secret',
+          },
+        },
       });
     }
     return { cap, emitted, requestId };
   }
 
-  it('preserves a rejected handshake and redacts its headers', () => {
+  it('keeps the rejected handshake status without copying untrusted response text', () => {
     const { cap, emitted, requestId } = openSocket(403);
     cap.handle(7, 'Network.webSocketClosed', { requestId });
 
     expect(emitted).toHaveLength(1);
     const p = payloadOf(emitted[0]!);
     expect(p).toMatchObject({ status: 403, failed: true });
-    expect(JSON.stringify(p.responseHeaders)).not.toContain('sid=synthetic');
+    expect(JSON.stringify(p)).not.toContain('synthetic-secret');
   });
 
   it('preserves a successful handshake without marking failure', () => {
@@ -86,7 +94,11 @@ describe('NetworkCapturer WebSockets', () => {
     cap.handle(7, 'Network.webSocketClosed', { requestId });
 
     expect(emitted).toHaveLength(1);
-    expect(payloadOf(emitted[0]!)).toMatchObject({ status: 101, failed: true });
+    expect(payloadOf(emitted[0]!)).toMatchObject({
+      status: 101,
+      failed: true,
+      failureReason: 'Invalid frame',
+    });
   });
 
   it('retains a connection error when recording stops before close', () => {
@@ -100,9 +112,47 @@ describe('NetworkCapturer WebSockets', () => {
     expect(emitted).toHaveLength(1);
     const p = payloadOf(emitted[0]!);
     expect(p.failed).toBe(true);
+    expect(p.failureReason).toBe('Connection failed');
     expect(p.status).toBeUndefined();
     cap.handle(7, 'Network.webSocketClosed', { requestId });
     expect(emitted).toHaveLength(1);
+  });
+
+  it.each([true, false])('protects frame error secrets with redaction enabled=%s', (enabled) => {
+    const { cap, emitted } = makeCapturer({
+      getSettings: () => ({ ...SETTINGS, redactionEnabled: enabled }),
+    });
+    const requestId = 'ws-sensitive';
+    cap.handle(7, 'Network.webSocketCreated', { requestId, url: 'wss://example.com/chat' });
+    cap.handle(7, 'Network.webSocketFrameError', {
+      requestId,
+      errorMessage: 'Connection failed: wss://user:synthetic@example.com/?token=synthetic Authorization: Bearer synthetic',
+    });
+    cap.flushOpen();
+
+    expect(payloadOf(emitted[0]!).failureReason).toBe(`Connection failed: ${REDACTED}`);
+    expect(JSON.stringify(emitted)).not.toContain('synthetic');
+  });
+
+  it('keeps a safe protocol error even if a later error is empty', () => {
+    const { cap, emitted, requestId } = openSocket(101);
+    cap.handle(7, 'Network.webSocketFrameError', {
+      requestId,
+      errorMessage: 'Unrecognized frame opcode: 3',
+    });
+    cap.handle(7, 'Network.webSocketFrameError', { requestId, errorMessage: '' });
+    cap.flushOpen();
+    expect(payloadOf(emitted[0]!).failureReason).toBe('Unrecognized frame opcode: 3');
+  });
+
+  it('does not replace a useful reason with a later redacted error', () => {
+    const { cap, emitted, requestId } = openSocket(101);
+    for (const errorMessage of ['Invalid frame', 'Bearer synthetic-secret']) {
+      cap.handle(7, 'Network.webSocketFrameError', { requestId, errorMessage });
+    }
+    cap.handle(7, 'Network.webSocketClosed', { requestId });
+    expect(payloadOf(emitted[0]!).failureReason).toBe('Invalid frame');
+    expect(JSON.stringify(emitted)).not.toContain('synthetic-secret');
   });
 
   it('emits one net-request with accumulated frames when a still-open socket is flushed', () => {
