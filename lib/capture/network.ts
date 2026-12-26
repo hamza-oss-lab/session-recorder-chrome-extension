@@ -46,6 +46,7 @@ export interface NetworkDeps {
 /** In-flight accumulation for a single request or WebSocket. */
 interface PartialRequest {
   requestId: string;
+  webSocketFailed?: boolean;
   /** Tab that owns this request; needed to emit still-open sockets on flush. */
   tabId?: number;
   method?: string;
@@ -145,6 +146,12 @@ export class NetworkCapturer {
         case 'Network.webSocketClosed':
           this.onWebSocketClosed(tabId, params);
           break;
+        case 'Network.webSocketHandshakeResponseReceived':
+          this.onWebSocketHandshakeResponse(params);
+          break;
+        case 'Network.webSocketFrameError':
+          this.onWebSocketFrameError(params);
+          break;
         default:
           break;
       }
@@ -173,7 +180,7 @@ export class NetworkCapturer {
     for (const [requestId, p] of Array.from(this.pending.entries())) {
       if (p.websocket !== true) continue;
       this.pending.delete(requestId);
-      this.emitRequest(p.tabId ?? -1, p, {});
+      this.emitRequest(p.tabId ?? -1, p, this.webSocketCompletion(p));
     }
   }
 
@@ -452,6 +459,37 @@ export class NetworkCapturer {
     frames.push(frame);
   }
 
+  private onWebSocketHandshakeResponse(
+    params: Record<string, unknown>,
+  ): void {
+    const requestId = asString(params.requestId);
+    if (!requestId) return;
+
+    const p = this.pending.get(requestId);
+    const response = asRecord(params.response);
+
+    if (!p?.websocket || !response) return;
+
+    applyResponse(p, response);
+  }
+
+  private onWebSocketFrameError(
+    params: Record<string, unknown>,
+  ): void {
+    const requestId = asString(params.requestId);
+    if (!requestId) return;
+
+    const p = this.pending.get(requestId);
+    if (!p?.websocket) return;
+    p.webSocketFailed = true;
+  }
+
+  private webSocketCompletion(p: PartialRequest): RequestCompletion {
+    return {
+      failed: p.webSocketFailed === true || (p.status ?? 0) >= 400,
+    };
+  }
+
   private onWebSocketClosed(
     tabId: number,
     params: Record<string, unknown>,
@@ -462,7 +500,7 @@ export class NetworkCapturer {
     if (!p) return;
     this.pending.delete(requestId);
     p.websocket = true;
-    this.emitRequest(tabId, p, {});
+    this.emitRequest(tabId, p, this.webSocketCompletion(p));
   }
 
   // --------------------------------------------------------------------------

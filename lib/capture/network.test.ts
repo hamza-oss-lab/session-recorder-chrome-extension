@@ -41,6 +41,70 @@ function payloadOf(raw: RawEvent): NetRequestPayload {
 }
 
 describe('NetworkCapturer WebSockets', () => {
+  function openSocket(status?: number) {
+    const { cap, emitted } = makeCapturer();
+    const requestId = 'ws-test';
+    cap.handle(7, 'Network.webSocketCreated', {
+      requestId,
+      url: 'ws://localhost:9000/chat',
+    });
+    if (status !== undefined) {
+      cap.handle(7, 'Network.webSocketHandshakeResponseReceived', {
+        requestId,
+        response: { status, headers: { 'Set-Cookie': 'sid=synthetic' } },
+      });
+    }
+    return { cap, emitted, requestId };
+  }
+
+  it('preserves a rejected handshake and redacts its headers', () => {
+    const { cap, emitted, requestId } = openSocket(403);
+    cap.handle(7, 'Network.webSocketClosed', { requestId });
+
+    expect(emitted).toHaveLength(1);
+    const p = payloadOf(emitted[0]!);
+    expect(p).toMatchObject({ status: 403, failed: true });
+    expect(JSON.stringify(p.responseHeaders)).not.toContain('sid=synthetic');
+  });
+
+  it('preserves a successful handshake without marking failure', () => {
+    const { cap, emitted, requestId } = openSocket(101);
+    cap.handle(7, 'Network.webSocketClosed', { requestId });
+
+    expect(emitted).toHaveLength(1);
+    const p = payloadOf(emitted[0]!);
+    expect(p.status).toBe(101);
+    expect(p.failed).toBeUndefined();
+  });
+
+  it('marks a frame error after a successful handshake as failed', () => {
+    const { cap, emitted, requestId } = openSocket(101);
+    cap.handle(7, 'Network.webSocketFrameError', {
+      requestId,
+      errorMessage: 'Invalid frame',
+    });
+    cap.handle(7, 'Network.webSocketClosed', { requestId });
+
+    expect(emitted).toHaveLength(1);
+    expect(payloadOf(emitted[0]!)).toMatchObject({ status: 101, failed: true });
+  });
+
+  it('retains a connection error when recording stops before close', () => {
+    const { cap, emitted, requestId } = openSocket();
+    cap.handle(7, 'Network.webSocketFrameError', {
+      requestId,
+      errorMessage: 'Connection failed',
+    });
+    cap.flushOpen();
+
+    expect(emitted).toHaveLength(1);
+    const p = payloadOf(emitted[0]!);
+    expect(p.failed).toBe(true);
+    expect(p.status).toBeUndefined();
+    cap.handle(7, 'Network.webSocketClosed', { requestId });
+    expect(emitted).toHaveLength(1);
+  });
+
   it('emits one net-request with accumulated frames when a still-open socket is flushed', () => {
     const { cap, emitted } = makeCapturer();
     const rid = 'ws-1';
