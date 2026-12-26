@@ -20,7 +20,7 @@ import type {
 } from '@/lib/session/types';
 import { API_SPEC_BODY_CAP_BYTES } from '@/lib/session/settings';
 import { isApiIsh } from '@/lib/export/openapi';
-import { redactBody, redactHeaders, redactUrl } from './redaction';
+import { REDACTED, redactBody, redactHeaders, redactUrl } from './redaction';
 
 /** Injected collaborators; see docs/internal-api.md §lib/capture/network.ts. */
 export interface NetworkDeps {
@@ -46,6 +46,8 @@ export interface NetworkDeps {
 /** In-flight accumulation for a single request or WebSocket. */
 interface PartialRequest {
   requestId: string;
+  webSocketFailed?: boolean;
+  webSocketFailureReason?: string;
   /** Tab that owns this request; needed to emit still-open sockets on flush. */
   tabId?: number;
   method?: string;
@@ -95,6 +97,37 @@ function applyResponse(p: PartialRequest, response: Record<string, unknown>): vo
   }
 }
 
+// CDP errors may echo arbitrary server text, credentials or entire URLs.
+// Keep only recognized diagnostics, even when general redaction is disabled.
+const WS_DIAGNOSTICS = [
+  'Connection failed',
+  'Invalid frame header',
+  'Invalid frame',
+  'WebSocket connection failed',
+  'Error during WebSocket handshake',
+  'WebSocket protocol error',
+  'Frame error',
+  'Received masked frame from server',
+  'Invalid UTF-8 in text frame',
+];
+
+function webSocketFailureReason(message: string): string {
+  if (/^Unrecognized frame opcode: (?:[0-9]|1[0-5])$/.test(message)) return message;
+  if (/^Error during WebSocket handshake: Unexpected response code: [1-5][0-9]{2}$/.test(message)) {
+    return message;
+  }
+  if (/^net::ERR_(?:CONNECTION_(?:REFUSED|RESET|CLOSED|TIMED_OUT)|NAME_NOT_RESOLVED|FAILED)$/.test(message)) {
+    return message;
+  }
+  for (const reason of WS_DIAGNOSTICS) {
+    if (message === reason) return reason;
+    if (message.startsWith(reason + ':') || message.startsWith(reason + ' ')) {
+      return `${reason}: ${REDACTED}`;
+    }
+  }
+  return REDACTED;
+}
+
 /** WebSocket frame text cap (bytes ~ chars). */
 const WS_FRAME_TEXT_CAP = 2 * 1024;
 /** Max WebSocket frames retained per socket. */
@@ -107,12 +140,15 @@ export class NetworkCapturer {
   private readonly emitQueue = new Map<string, Promise<void>>();
   /** Bumped on reset so deferred emits from a previous recording are dropped. */
   private generation = 0;
+  private socketsFlushed = false;
 
   constructor(private readonly deps: NetworkDeps) {}
 
   /** Route a `Network.*` CDP event. Never throws. */
   handle(tabId: number, method: string, params: Record<string, unknown>): void {
     try {
+      // Debugger events can arrive between the stop-time flush and detach.
+      if (this.socketsFlushed && method.startsWith('Network.webSocket')) return;
       switch (method) {
         case 'Network.requestWillBeSent':
           this.onRequestWillBeSent(tabId, params);
@@ -145,6 +181,12 @@ export class NetworkCapturer {
         case 'Network.webSocketClosed':
           this.onWebSocketClosed(tabId, params);
           break;
+        case 'Network.webSocketHandshakeResponseReceived':
+          this.onWebSocketHandshakeResponse(tabId, params);
+          break;
+        case 'Network.webSocketFrameError':
+          this.onWebSocketFrameError(tabId, params);
+          break;
         default:
           break;
       }
@@ -155,6 +197,7 @@ export class NetworkCapturer {
 
   /** Drop all in-flight state (e.g. between sessions). */
   reset(): void {
+    this.socketsFlushed = false;
     this.pending.clear();
     this.httpChains.clear();
     this.emitQueue.clear();
@@ -170,10 +213,11 @@ export class NetworkCapturer {
    * `pending`, so a later `webSocketClosed` will not double-emit it.
    */
   flushOpen(): void {
+    this.socketsFlushed = true;
     for (const [requestId, p] of Array.from(this.pending.entries())) {
       if (p.websocket !== true) continue;
       this.pending.delete(requestId);
-      this.emitRequest(p.tabId ?? -1, p, {});
+      this.emitRequest(p.tabId ?? -1, p, this.webSocketCompletion(p));
     }
   }
 
@@ -398,17 +442,27 @@ export class NetworkCapturer {
   // WebSockets
   // --------------------------------------------------------------------------
 
+  // Attaching mid-connection can miss webSocketCreated. Keep the tab and
+  // socket identity without inventing a URL or handshake status.
+  private ensureWebSocket(tabId: number, requestId: string): PartialRequest | undefined {
+    const existing = this.pending.get(requestId);
+    if (existing && !existing.websocket) return;
+    const p = existing ?? this.ensure(requestId);
+    p.tabId = tabId;
+    p.websocket = true;
+    p.resourceType = 'WebSocket';
+    return p;
+  }
+
   private onWebSocketCreated(
     tabId: number,
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
-    const p = this.ensure(requestId);
-    p.tabId = tabId;
-    p.websocket = true;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     p.method = 'GET';
-    p.resourceType = 'WebSocket';
     const url = asString(params.url);
     if (url) p.url = url;
     const initiator = asRecord(params.initiator);
@@ -425,9 +479,8 @@ export class NetworkCapturer {
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
-    const p = this.ensure(requestId);
-    p.tabId = tabId;
-    p.websocket = true;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     const frames = (p.wsFrames ??= []);
     if (frames.length >= WS_FRAME_CAP) return;
 
@@ -452,6 +505,45 @@ export class NetworkCapturer {
     frames.push(frame);
   }
 
+  private onWebSocketHandshakeResponse(
+    tabId: number,
+    params: Record<string, unknown>,
+  ): void {
+    const requestId = asString(params.requestId);
+    if (!requestId) return;
+
+    const response = asRecord(params.response);
+    if (typeof response?.status !== 'number') return;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
+    // Handshake headers and reason text can echo credentials or subprotocol tokens.
+    p.status = response.status;
+  }
+
+  private onWebSocketFrameError(
+    tabId: number,
+    params: Record<string, unknown>,
+  ): void {
+    const requestId = asString(params.requestId);
+    if (!requestId) return;
+
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
+    p.webSocketFailed = true;
+    const message = asString(params.errorMessage)?.trim();
+    // Keep the first useful diagnostic across repeated frame errors.
+    if (message && (!p.webSocketFailureReason || p.webSocketFailureReason === REDACTED)) {
+      p.webSocketFailureReason = webSocketFailureReason(message);
+    }
+  }
+
+  private webSocketCompletion(p: PartialRequest): RequestCompletion {
+    return {
+      failed: p.webSocketFailed === true || (p.status ?? 0) >= 400,
+      failureReason: p.webSocketFailureReason,
+    };
+  }
+
   private onWebSocketClosed(
     tabId: number,
     params: Record<string, unknown>,
@@ -459,10 +551,9 @@ export class NetworkCapturer {
     const requestId = asString(params.requestId);
     if (!requestId) return;
     const p = this.pending.get(requestId);
-    if (!p) return;
+    if (!p?.websocket) return;
     this.pending.delete(requestId);
-    p.websocket = true;
-    this.emitRequest(tabId, p, {});
+    this.emitRequest(tabId, p, this.webSocketCompletion(p));
   }
 
   // --------------------------------------------------------------------------
