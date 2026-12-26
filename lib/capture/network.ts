@@ -140,12 +140,15 @@ export class NetworkCapturer {
   private readonly emitQueue = new Map<string, Promise<void>>();
   /** Bumped on reset so deferred emits from a previous recording are dropped. */
   private generation = 0;
+  private socketsFlushed = false;
 
   constructor(private readonly deps: NetworkDeps) {}
 
   /** Route a `Network.*` CDP event. Never throws. */
   handle(tabId: number, method: string, params: Record<string, unknown>): void {
     try {
+      // Debugger events can arrive between the stop-time flush and detach.
+      if (this.socketsFlushed && method.startsWith('Network.webSocket')) return;
       switch (method) {
         case 'Network.requestWillBeSent':
           this.onRequestWillBeSent(tabId, params);
@@ -179,10 +182,10 @@ export class NetworkCapturer {
           this.onWebSocketClosed(tabId, params);
           break;
         case 'Network.webSocketHandshakeResponseReceived':
-          this.onWebSocketHandshakeResponse(params);
+          this.onWebSocketHandshakeResponse(tabId, params);
           break;
         case 'Network.webSocketFrameError':
-          this.onWebSocketFrameError(params);
+          this.onWebSocketFrameError(tabId, params);
           break;
         default:
           break;
@@ -194,6 +197,7 @@ export class NetworkCapturer {
 
   /** Drop all in-flight state (e.g. between sessions). */
   reset(): void {
+    this.socketsFlushed = false;
     this.pending.clear();
     this.httpChains.clear();
     this.emitQueue.clear();
@@ -209,6 +213,7 @@ export class NetworkCapturer {
    * `pending`, so a later `webSocketClosed` will not double-emit it.
    */
   flushOpen(): void {
+    this.socketsFlushed = true;
     for (const [requestId, p] of Array.from(this.pending.entries())) {
       if (p.websocket !== true) continue;
       this.pending.delete(requestId);
@@ -437,17 +442,27 @@ export class NetworkCapturer {
   // WebSockets
   // --------------------------------------------------------------------------
 
+  // Attaching mid-connection can miss webSocketCreated. Keep the tab and
+  // socket identity without inventing a URL or handshake status.
+  private ensureWebSocket(tabId: number, requestId: string): PartialRequest | undefined {
+    const existing = this.pending.get(requestId);
+    if (existing && !existing.websocket) return;
+    const p = existing ?? this.ensure(requestId);
+    p.tabId = tabId;
+    p.websocket = true;
+    p.resourceType = 'WebSocket';
+    return p;
+  }
+
   private onWebSocketCreated(
     tabId: number,
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
-    const p = this.ensure(requestId);
-    p.tabId = tabId;
-    p.websocket = true;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     p.method = 'GET';
-    p.resourceType = 'WebSocket';
     const url = asString(params.url);
     if (url) p.url = url;
     const initiator = asRecord(params.initiator);
@@ -464,9 +479,8 @@ export class NetworkCapturer {
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
-    const p = this.ensure(requestId);
-    p.tabId = tabId;
-    p.websocket = true;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     const frames = (p.wsFrames ??= []);
     if (frames.length >= WS_FRAME_CAP) return;
 
@@ -492,27 +506,29 @@ export class NetworkCapturer {
   }
 
   private onWebSocketHandshakeResponse(
+    tabId: number,
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
 
-    const p = this.pending.get(requestId);
     const response = asRecord(params.response);
-
-    if (!p?.websocket || typeof response?.status !== 'number') return;
+    if (typeof response?.status !== 'number') return;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     // Handshake headers and reason text can echo credentials or subprotocol tokens.
     p.status = response.status;
   }
 
   private onWebSocketFrameError(
+    tabId: number,
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId) return;
 
-    const p = this.pending.get(requestId);
-    if (!p?.websocket) return;
+    const p = this.ensureWebSocket(tabId, requestId);
+    if (!p) return;
     p.webSocketFailed = true;
     const message = asString(params.errorMessage)?.trim();
     // Keep the first useful diagnostic across repeated frame errors.
@@ -535,9 +551,8 @@ export class NetworkCapturer {
     const requestId = asString(params.requestId);
     if (!requestId) return;
     const p = this.pending.get(requestId);
-    if (!p) return;
+    if (!p?.websocket) return;
     this.pending.delete(requestId);
-    p.websocket = true;
     this.emitRequest(tabId, p, this.webSocketCompletion(p));
   }
 
