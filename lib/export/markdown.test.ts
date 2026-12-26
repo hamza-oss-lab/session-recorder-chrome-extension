@@ -297,6 +297,33 @@ describe('renderReport', () => {
     expect(md).toMatch(/## \[00:00\] NAV https:\/\/app\.example\.com\/cart/);
   });
 
+  it('shows both 101 and the WebSocket failure on the request line', () => {
+    const input = buildSession();
+    input.events = [
+      ev({
+        t: 3000,
+        tabId: 1,
+        type: 'net-request',
+        payload: {
+          requestId: 'ws-1',
+          method: 'GET',
+          url: 'wss://example.com/chat',
+          websocket: true,
+          status: 101,
+          failed: true,
+          requestHeaders: [],
+          responseHeaders: [],
+        },
+      }),
+    ];
+
+    const line = renderReport(input)
+      .split('\n')
+      .find((row) => row.includes('GET /chat [ws]'));
+    expect(line).toMatch(/\bfailed\b/i);
+    expect(line).toMatch(/\b101\b/);
+  });
+
   it('renders the network request with method, status and body', () => {
     const md = renderReport(buildSession());
     expect(md).toContain('500 POST /v1/orders');

@@ -460,11 +460,11 @@ function renderNetRequest(
 ): void {
   const clock = `[${formatClock(e.t)}]`;
   const p = e.payload;
-  const status = p.failed
-    ? `FAILED${p.failureReason ? ` (${p.failureReason})` : ''}`
-    : p.status != null
-      ? String(p.status)
-      : '—';
+  let status = p.status != null ? String(p.status) : '—';
+  if (p.failed) {
+    status = p.status != null ? `${status} FAILED` : 'FAILED';
+    if (p.failureReason) status += ` (${p.failureReason})`;
+  }
   const path = urlPath(p.url);
   const ws = p.websocket ? ' [ws]' : '';
   lines.push('');
